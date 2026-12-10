@@ -47,6 +47,14 @@ object LocalHttpServer {
                                 listFiles()
                             }
 
+                            session.method == Method.GET && session.uri == "/api/upload-progress" -> {
+                                getUploadProgress()
+                            }
+
+                            session.method == Method.POST && session.uri == "/api/upload-progress" -> {
+                                updateUploadProgress(session)
+                            }
+
                             session.method == Method.POST && session.uri == "/api/upload" -> {
                                 uploadFile(session)
                             }
@@ -495,9 +503,33 @@ function uploadFile(file) {
 
         const xhr = new XMLHttpRequest();
         const started = Date.now();
+        const uploadId = started.toString() + '-' + Math.random().toString(36).slice(2);
         let previousLoaded = 0;
         let previousTime = started;
         let speed = 0;
+        let lastStatusSent = 0;
+
+        function sendUploadStatus(status, loaded, total, currentSpeed, remaining) {
+            const now = Date.now();
+            if (status === 'uploading' && now - lastStatusSent < 450) return;
+            lastStatusSent = now;
+
+            fetch('/api/upload-progress', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    uploadId: uploadId,
+                    fileName: file.name,
+                    loaded: loaded,
+                    total: total,
+                    speed: currentSpeed,
+                    remaining: remaining,
+                    status: status
+                })
+            }).catch(() => {});
+        }
+
+        sendUploadStatus('uploading', 0, file.size, 0, 0);
 
         xhr.open('POST', '/api/upload?filename=' + encodeURIComponent(file.name));
 
@@ -517,25 +549,44 @@ function uploadFile(file) {
             const remaining = speed > 0 ? (event.total - event.loaded) / speed : 0;
             details.textContent = percent + '% · ' + formatSize(speed) + '/с · осталось ' + Math.ceil(remaining) + ' с';
             bar.value = percent;
+
+            sendUploadStatus(
+                'uploading',
+                event.loaded,
+                event.total,
+                speed,
+                Math.ceil(remaining)
+            );
         });
 
         xhr.onload = () => {
+            let finalStatus = 'error';
             try {
                 const data = JSON.parse(xhr.responseText);
                 if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
                     details.textContent = 'Готово · ' + formatSize(file.size);
                     bar.value = 100;
+                    finalStatus = 'completed';
                 } else {
                     details.textContent = 'Ошибка: ' + (data.error || xhr.status);
                 }
             } catch (_) {
                 details.textContent = 'Ошибка ответа сервера';
             }
+
+            sendUploadStatus(
+                finalStatus,
+                file.size,
+                file.size,
+                speed,
+                0
+            );
             resolve();
         };
 
         xhr.onerror = () => {
             details.textContent = 'Ошибка соединения';
+            sendUploadStatus('error', previousLoaded, file.size, speed, 0);
             resolve();
         };
 
@@ -544,7 +595,6 @@ function uploadFile(file) {
         xhr.send(form);
     });
 }
-
 async function uploadFiles(files) {
     if (!files || !files.length) return;
 
@@ -653,6 +703,61 @@ loadFiles();
                 .put("ok", true)
                 .put("files", array)
         )
+    }
+
+    @Volatile
+    private var currentUploadProgress = JSONObject()
+        .put("status", "idle")
+
+    fun getUploadProgressSnapshot(): JSONObject {
+        return JSONObject(currentUploadProgress.toString())
+    }
+
+    private fun getUploadProgress(): Response {
+        return jsonResponse(
+            JSONObject()
+                .put("ok", true)
+                .put("upload", currentUploadProgress)
+        )
+    }
+
+    private fun updateUploadProgress(session: IHTTPSession): Response {
+        val bodyFiles = HashMap<String, String>()
+        session.parseBody(bodyFiles)
+
+        val body = bodyFiles["postData"]
+            ?: return jsonResponse(
+                JSONObject().put("error", "Не переданы данные прогресса"),
+                Response.Status.BAD_REQUEST
+            )
+
+        val data = try {
+            JSONObject(body)
+        } catch (_: Exception) {
+            return jsonResponse(
+                JSONObject().put("error", "Некорректные данные прогресса"),
+                Response.Status.BAD_REQUEST
+            )
+        }
+
+        val status = data.optString("status", "uploading")
+        if (status !in setOf("uploading", "completed", "error")) {
+            return jsonResponse(
+                JSONObject().put("error", "Некорректный статус загрузки"),
+                Response.Status.BAD_REQUEST
+            )
+        }
+
+        currentUploadProgress = JSONObject()
+            .put("fileName", data.optString("fileName", ""))
+            .put("loaded", data.optLong("loaded", 0).coerceAtLeast(0))
+            .put("total", data.optLong("total", 0).coerceAtLeast(0))
+            .put("speed", data.optDouble("speed", 0.0).coerceAtLeast(0.0))
+            .put("remaining", data.optLong("remaining", 0).coerceAtLeast(0))
+            .put("status", status)
+            .put("updatedAt", System.currentTimeMillis())
+
+        return jsonResponse(JSONObject().put("ok", true))
     }
 
     private fun uploadFile(session: IHTTPSession): Response {

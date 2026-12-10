@@ -48,6 +48,7 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 private val Blue = Color(0xFF2563EB)
 
@@ -411,6 +412,127 @@ fun ServerCard(
     }
 }
 
+private data class UploadProgressUi(
+    val fileName: String,
+    val loaded: Long,
+    val total: Long,
+    val speed: Double,
+    val remaining: Long
+) {
+    val percent: Int
+        get() = if (total > 0) ((loaded * 100) / total).toInt().coerceIn(0, 100) else 0
+
+    val fraction: Float
+        get() = if (total > 0) (loaded.toFloat() / total).coerceIn(0f, 1f) else 0f
+}
+
+private fun readUploadProgressUi(): UploadProgressUi? {
+    return try {
+        val data = LocalHttpServer.getUploadProgressSnapshot()
+
+        if (data.optString("status") != "uploading") return null
+
+        val updatedAt = data.optLong("updatedAt", 0L)
+        if (updatedAt == 0L || System.currentTimeMillis() - updatedAt > 5000L) {
+            return null
+        }
+
+        UploadProgressUi(
+            fileName = data.optString("fileName", "Загрузка файла"),
+            loaded = data.optLong("loaded", 0L).coerceAtLeast(0L),
+            total = data.optLong("total", 0L).coerceAtLeast(0L),
+            speed = data.optDouble("speed", 0.0).coerceAtLeast(0.0),
+            remaining = data.optLong("remaining", 0L).coerceAtLeast(0L)
+        )
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun formatUploadSize(bytes: Long): String {
+    return when {
+        bytes < 1024 -> "$bytes Б"
+        bytes < 1024L * 1024L -> String.format("%.1f КБ", bytes / 1024.0)
+        bytes < 1024L * 1024L * 1024L ->
+            String.format("%.1f МБ", bytes / (1024.0 * 1024.0))
+        else -> String.format("%.2f ГБ", bytes / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+@Composable
+private fun UploadProgressRow(
+    progress: UploadProgressUi,
+    isTV: Boolean
+) {
+    val colors = MaterialTheme.colorScheme
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                colors.primary.copy(alpha = 0.07f),
+                RoundedCornerShape(10.dp)
+            )
+            .padding(
+                horizontal = if (isTV) 10.dp else 7.dp,
+                vertical = if (isTV) 12.dp else 8.dp
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(9.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .background(
+                    colors.primary.copy(alpha = 0.14f),
+                    RoundedCornerShape(8.dp)
+                )
+                .padding(
+                    horizontal = if (isTV) 9.dp else 6.dp,
+                    vertical = if (isTV) 8.dp else 5.dp
+                )
+        ) {
+            Text(
+                "ЗАГР",
+                color = colors.primary,
+                fontSize = if (isTV) 11.sp else 9.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Text(
+                progress.fileName,
+                fontSize = if (isTV) 17.sp else 12.sp,
+                color = colors.onSurface,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+            )
+
+            LinearProgressIndicator(
+                progress = { progress.fraction },
+                modifier = Modifier.fillMaxWidth(),
+                color = colors.primary,
+                trackColor = colors.surfaceVariant
+            )
+
+            Text(
+                "${progress.percent}%  •  ${formatUploadSize(progress.speed.toLong())}/с  •  осталось ${progress.remaining} с",
+                fontSize = if (isTV) 13.sp else 10.sp,
+                color = colors.onSurfaceVariant,
+                maxLines = 2
+            )
+
+            Text(
+                "${formatUploadSize(progress.loaded)} из ${formatUploadSize(progress.total)}",
+                fontSize = if (isTV) 12.sp else 9.sp,
+                color = colors.onSurfaceVariant
+            )
+        }
+    }
+}
 @Composable
 fun FilesCard(
     modifier: Modifier = Modifier,
@@ -420,6 +542,16 @@ fun FilesCard(
 ) {
     val colors = MaterialTheme.colorScheme
     val context = androidx.compose.ui.platform.LocalContext.current
+    var uploadProgress by remember { mutableStateOf<UploadProgressUi?>(null) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            uploadProgress = withContext(Dispatchers.IO) {
+                readUploadProgressUi()
+            }
+            delay(400)
+        }
+    }
 
     var files by remember { mutableStateOf<List<StoredFile>>(emptyList()) }
     var focusedFile by remember { mutableStateOf<String?>(null) }
@@ -586,7 +718,11 @@ fun FilesCard(
                 }
             }
 
-            if (recentFiles.isEmpty()) {
+            uploadProgress?.let {
+                UploadProgressRow(progress = it, isTV = isTV)
+            }
+
+            if (recentFiles.isEmpty() && uploadProgress == null) {
                 Text(
                     "Файлов пока нет",
                     modifier = Modifier.padding(vertical = 14.dp),
@@ -692,6 +828,21 @@ fun FilesScreen(onBack: () -> Unit) {
     var ignoreNextMenuClick by remember { mutableStateOf(false) }
     var fileToDelete by remember { mutableStateOf<StoredFile?>(null) }
     val firstFileFocusRequester = remember { FocusRequester() }
+    var uploadProgress by remember { mutableStateOf<UploadProgressUi?>(null) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            uploadProgress = withContext(Dispatchers.IO) {
+                readUploadProgressUi()
+            }
+
+            files = withContext(Dispatchers.IO) {
+                FileStorage.getFiles(context)
+            }
+
+            delay(700)
+        }
+    }
 
     LaunchedEffect(isLoading, files) {
         if (!isLoading && files.isNotEmpty()) {
@@ -844,7 +995,7 @@ fun FilesScreen(onBack: () -> Unit) {
                 ) {
                     CircularProgressIndicator()
                 }
-            } else if (files.isEmpty()) {
+            } else if (files.isEmpty() && uploadProgress == null) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(22.dp),
@@ -884,6 +1035,10 @@ fun FilesScreen(onBack: () -> Unit) {
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(if (isTV) 8.dp else 12.dp)
                 ) {
+                    uploadProgress?.let {
+                        UploadProgressRow(progress = it, isTV = isTV)
+                    }
+
                     files.forEachIndexed { index, file ->
                         var focused by remember(file.name) {
                             mutableStateOf(false)
